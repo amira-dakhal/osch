@@ -98,6 +98,3 @@ ocsh> quit
 - **Builtins non forkables** : certaines commandes comme `go`/`cd`, `quit`/`exit` ou `export` doivent s'exécuter directement dans le shell parent et non dans un fils, sinon le changement de dossier, la sortie ou la variable d'environnement disparaîtraient à la fin du fils.
 - **IPC et descripteurs de fichiers (`0`, `1`, `2`)** : chaque processus utilise `0` (entrée standard), `1` (sortie standard) et `2` (erreur standard) ; `pipe()` crée un canal entre deux commandes (`->`), et `dup2()` redirige ces entrées/sorties vers un fichier (`<`, `>`, `>>`) ou vers un pipe.
 - **Signaux et frontière mode utilisateur / mode noyau** : un signal (comme `SIGINT` avec `Ctrl+C`) est un message envoyé à un processus pour l'interrompre ou le prévenir ; le mode utilisateur est l'espace normal de ton programme, et le mode noyau est l'espace privilégié où le système exécute les appels système (`fork`, `open`, `pipe`, etc.).
-  
-
-
