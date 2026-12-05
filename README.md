@@ -15,7 +15,7 @@
 ├── README.md           # Description du projet et instructions d'exécution
 ├── report.pdf          # Rapport de 2 à 4 pages (approche, difficultés, résultats, liens avec le cours)
 └── demo.mp4            # Vidéo de démonstration (caméra ouverte) présentant le travail et le code
-
+```
 2. Architecture et fonctionnalités implémentées
 Boucle REPL (main, print_prompt, read_interactive, execute_line) : affiche le prompt ocsh:<répertoire_courant>>  (ou ocsh> ), lit la ligne saisie caractère par caractère en mode brut (termios) avec gestion du retour arrière, Ctrl+D et auto-complétion des fichiers via la touche Tab (complete_filename), effectue la substitution de commandes et l'expansion des variables, découpe le pipeline sur ->, analyse les arguments (tokenize) puis exécute les processus.
 
