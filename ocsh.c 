@@ -1,589 +1,776 @@
 /*
- * ocsh - Mini-shell en C (Projet 3, Systemes d'Exploitation, UIR/ESIN)
+ * ocsh - Mini-shell en C
+ * Projet 3 : Systèmes d'exploitation
  *
- * Fonctionnalites :
- *  - Boucle REPL : lecture -> expansion -> decoupage par "->" -> fork/execvp/wait
- *  - Builtins : go quit path say info past osinfo export (+ VAR=valeur)
- *  - Alias    : list show copy move del newdir newfile
- *  - Redirections : >  >>  <   (via dup2)
- *  - Pipes    : cmd1 -> cmd2 -> cmd3   (via pipe + dup2)
- *  - Arriere-plan : &   ; signaux SIGINT / SIGCHLD
- *  - Variables : $VAR ${VAR} $? $!  ; export
- *  - Substitution : $(...) et `...` ; fichier ~/.ocshrc
- *  - Historique (past) ; completion si compile avec READLINE=1
- *  - Mode script : ./ocsh script.ocsh   (une commande par ligne)
+ * Fonctionnalités de cette version :
+ * - boucle interactive (REPL)
+ * - exécution des commandes externes avec fork/execvp/waitpid
+ * - builtins : go, quit, pwd, say, help, history, path, info, export
+ * - alias demandés dans le sujet : list, show, copy, move, del,
+ *   newdir et newfile
+ * - redirections : <, > et >>
+ * - pipes : opérateur -> (exemple : show fichier.txt -> wc -l)
+ * - arrière-plan avec &
+ *
+ * Limites pédagogiques :
+ * - le parseur gère les guillemets simples/doubles, mais ce n'est pas
+ *   un parseur Bash complet ;
+ * - pas encore de job control complet (jobs/fg/bg), de substitution
+ *   $(...), de fichier .ocshrc ni de langage de script if/for/while.
  */
-#define _GNU_SOURCE
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#define _POSIX_C_SOURCE 200809L
+
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <dirent.h>
+#include <termios.h>
 #include <signal.h>
-#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
-#ifdef USE_READLINE
-#include <readline/readline.h>
-#include <readline/history.h>
-#endif
-
+#define MAX_LINE 4096
 #define MAX_ARGS 128
-#define MAX_CMDS 32
-#define MAX_HIST 1000
-#define SP(c) isspace((unsigned char)(c))
+#define HISTORY_SIZE 100
+#define MAX_STAGES 16
 
-/* ---------- Structures et etat global ---------- */
+static char *history[HISTORY_SIZE];
+static int history_count = 0;
+static int last_status = 0;
+static pid_t last_background_pid = -1;
+static int shell_running = 1;
 
-typedef struct {
-    char *argv[MAX_ARGS];
-    int   argc;
-    char *in_file;   /* redirection  <  */
-    char *out_file;  /* redirection  >  ou  >> */
-    int   append;    /* 1 si >> */
-} Cmd;
+/* ---------- Outils généraux ---------- */
 
-static int   last_status = 0;      /* $?  */
-static pid_t last_bg_pid = 0;      /* $!  */
-static char *history[MAX_HIST];
-static int   hist_count = 0;
-static volatile sig_atomic_t done_count = 0;
-static volatile pid_t done_pids[64];
-
-static void execute_line(const char *line);
-
-/* ---------- Petit buffer de chaine dynamique ---------- */
-
-typedef struct { char *s; size_t len, cap; } Buf;
-
-static void buf_add(Buf *b, const char *src, size_t n) {
-    if (b->len + n + 1 > b->cap) {
-        b->cap = (b->len + n + 1) * 2;
-        b->s = realloc(b->s, b->cap);
-        if (!b->s) { perror("realloc"); exit(1); }
+static void add_history(const char *line) {
+    if (!line || !*line) return;
+    if (history_count == HISTORY_SIZE) {
+        free(history[0]);
+        memmove(history, history + 1, sizeof(char *) * (HISTORY_SIZE - 1));
+        history_count--;
     }
-    memcpy(b->s + b->len, src, n);
-    b->len += n;
-    b->s[b->len] = '\0';
+    history[history_count++] = strdup(line);
 }
 
-static void buf_init(Buf *b) {
-    b->s = NULL; b->len = 0; b->cap = 0;
-    buf_add(b, "", 0);
+static void print_prompt(void) {
+    char cwd[1024];
+    if (getcwd(cwd, sizeof(cwd)))
+        printf("ocsh:%s> ", cwd);
+    else
+        printf("ocsh> ");
+    fflush(stdout);
 }
 
-/* ---------- Signaux ---------- */
 
-static void on_sigint(int sig) {
-    (void)sig;
-    ssize_t r = write(STDOUT_FILENO, "\n", 1);
-    (void)r;
-}
+static int execute_line(char *line);
 
-/* SIGCHLD : recolte les processus d'arriere-plan termines (evite les zombies) */
-static void on_sigchld(int sig) {
-    (void)sig;
-    int saved = errno;
-    pid_t p;
-    while ((p = waitpid(-1, NULL, WNOHANG)) > 0)
-        if (done_count < 64) done_pids[done_count++] = p;
-    errno = saved;
-}
+/* Exécute le contenu d'une substitution de commande et récupère sa sortie.
+ * Les formes $(commande) et `commande` sont reconnues.
+ */
+static char *command_substitute(const char *input) {
+    size_t cap = strlen(input) * 4 + 128, out = 0;
+    char *result = malloc(cap);
+    if (!result) return NULL;
 
-static void chld_mask(int how) {
-    sigset_t s;
-    sigemptyset(&s);
-    sigaddset(&s, SIGCHLD);
-    sigprocmask(how, &s, NULL);
-}
+    for (size_t i = 0; input[i];) {
+        size_t consumed = 0;
 
-static void report_done(void) {
-    chld_mask(SIG_BLOCK);
-    for (int i = 0; i < done_count; i++)
-        printf("[ocsh] processus %d termine\n", (int)done_pids[i]);
-    done_count = 0;
-    chld_mask(SIG_UNBLOCK);
-}
-
-/* ---------- Substitution de commande : execute cmdline, renvoie sa sortie ---------- */
-
-static char *capture(const char *cmdline) {
-    int fd[2];
-    if (pipe(fd) < 0) return strdup("");
-    fflush(NULL);
-    chld_mask(SIG_BLOCK);
-    pid_t pid = fork();
-    if (pid == 0) {
-        chld_mask(SIG_UNBLOCK);
-        close(fd[0]);
-        dup2(fd[1], STDOUT_FILENO);
-        close(fd[1]);
-        execute_line(cmdline);
-        fflush(stdout);
-        _exit(last_status);
-    }
-    close(fd[1]);
-    Buf b; buf_init(&b);
-    char tmp[512];
-    ssize_t n;
-    while ((n = read(fd[0], tmp, sizeof tmp)) > 0) buf_add(&b, tmp, (size_t)n);
-    close(fd[0]);
-    waitpid(pid, NULL, 0);
-    chld_mask(SIG_UNBLOCK);
-    while (b.len > 0 && b.s[b.len - 1] == '\n') b.s[--b.len] = '\0';
-    return b.s;
-}
-
-/* ---------- Expansion : $VAR ${VAR} $? $! $(...) `...` ---------- */
-
-static void add_str(Buf *b, const char *s) { if (s) buf_add(b, s, strlen(s)); }
-
-static char *expand(const char *in) {
-    Buf b; buf_init(&b);
-    int sq = 0;  /* dans des apostrophes : aucune expansion */
-    const char *p = in;
-    while (*p) {
-        if (*p == '\'') { sq = !sq; buf_add(&b, p, 1); p++; continue; }
-        if (sq)         { buf_add(&b, p, 1); p++; continue; }
-
-        if (*p == '`') {
-            const char *e = strchr(p + 1, '`');
-            if (!e) { buf_add(&b, p, 1); p++; continue; }
-            char *sub = strndup(p + 1, (size_t)(e - (p + 1)));
-            char *out = capture(sub);
-            add_str(&b, out); free(out); free(sub);
-            p = e + 1;
-            continue;
-        }
-        if (*p != '$') { buf_add(&b, p, 1); p++; continue; }
-
-        p++;  /* on est apres le '$' */
-        if (*p == '(') {
+        if (input[i] == '$' && input[i + 1] == '(') {
+            size_t j = i + 2;
             int depth = 1;
-            const char *q = p + 1;
-            while (*q && depth) {
-                if (*q == '(') depth++;
-                else if (*q == ')') depth--;
-                q++;
+            while (input[j] && depth) {
+                if (input[j] == '(') depth++;
+                else if (input[j] == ')') depth--;
+                j++;
             }
-            if (depth) { buf_add(&b, "$", 1); continue; }  /* parenthese non fermee */
-            char *sub = strndup(p + 1, (size_t)((q - 1) - (p + 1)));
-            char *out = capture(sub);
-            add_str(&b, out); free(out); free(sub);
-            p = q;
-        } else if (*p == '{') {
-            const char *e = strchr(p, '}');
-            if (!e) { buf_add(&b, "$", 1); continue; }
-            char *name = strndup(p + 1, (size_t)(e - p - 1));
-            add_str(&b, getenv(name));
-            free(name);
-            p = e + 1;
-        } else if (*p == '?') {
-            char num[16]; snprintf(num, sizeof num, "%d", last_status);
-            add_str(&b, num); p++;
-        } else if (*p == '!') {
-            char num[16]; snprintf(num, sizeof num, "%d", (int)last_bg_pid);
-            add_str(&b, num); p++;
-        } else if (isalpha((unsigned char)*p) || *p == '_') {
-            const char *q = p;
-            while (isalnum((unsigned char)*q) || *q == '_') q++;
-            char *name = strndup(p, (size_t)(q - p));
-            add_str(&b, getenv(name));
-            free(name);
-            p = q;
-        } else {
-            buf_add(&b, "$", 1);
-        }
-    }
-    return b.s;
-}
-
-/* ---------- Analyse : decoupage par "->" puis en arguments/redirections ---------- */
-
-static int split_pipeline(char *line, char **segs) {
-    int n = 0, sq = 0, dq = 0;
-    segs[n++] = line;
-    for (char *p = line; *p; p++) {
-        if (*p == '\'' && !dq) sq = !sq;
-        else if (*p == '"' && !sq) dq = !dq;
-        else if (!sq && !dq && p[0] == '-' && p[1] == '>') {
-            *p = '\0';
-            p++;                       /* saute le '>' */
-            if (n >= MAX_CMDS) return -1;
-            segs[n++] = p + 1;
-        }
-    }
-    return n;
-}
-
-static int parse_cmd(char *s, Cmd *c) {
-    memset(c, 0, sizeof *c);
-    while (*s) {
-        while (SP(*s)) s++;
-        if (!*s) break;
-
-        int redir = 0;  /* 1: <   2: >   3: >> */
-        if (s[0] == '>' && s[1] == '>') { redir = 3; s += 2; }
-        else if (*s == '>')             { redir = 2; s++; }
-        else if (*s == '<')             { redir = 1; s++; }
-        if (redir) while (SP(*s)) s++;
-
-        Buf w; buf_init(&w);
-        int sq = 0, dq = 0;
-        while (*s && (sq || dq || (!SP(*s) && *s != '>' && *s != '<'))) {
-            if (*s == '\'' && !dq) { sq = !sq; s++; continue; }
-            if (*s == '"'  && !sq) { dq = !dq; s++; continue; }
-            buf_add(&w, s, 1);
-            s++;
-        }
-        if (redir && w.len == 0) {
-            fprintf(stderr, "ocsh: nom de fichier manquant apres la redirection\n");
-            free(w.s);
-            return -1;
-        }
-        if (redir == 1)      c->in_file = w.s;
-        else if (redir == 2) { c->out_file = w.s; c->append = 0; }
-        else if (redir == 3) { c->out_file = w.s; c->append = 1; }
-        else {
-            if (c->argc >= MAX_ARGS - 1) {
-                fprintf(stderr, "ocsh: trop d'arguments\n");
-                free(w.s);
-                return -1;
-            }
-            c->argv[c->argc++] = w.s;
-        }
-    }
-    c->argv[c->argc] = NULL;
-    return 0;
-}
-
-static void free_cmd(Cmd *c) {
-    for (int i = 0; i < c->argc; i++) free(c->argv[i]);
-    free(c->in_file);
-    free(c->out_file);
-}
-
-/* ---------- Redirections avec dup2 ---------- */
-
-static int apply_redirs(Cmd *c) {
-    if (c->in_file) {
-        int fd = open(c->in_file, O_RDONLY);
-        if (fd < 0) { perror(c->in_file); return -1; }
-        dup2(fd, STDIN_FILENO);
-        close(fd);
-    }
-    if (c->out_file) {
-        int flags = O_WRONLY | O_CREAT | (c->append ? O_APPEND : O_TRUNC);
-        int fd = open(c->out_file, flags, 0644);
-        if (fd < 0) { perror(c->out_file); return -1; }
-        dup2(fd, STDOUT_FILENO);
-        close(fd);
-    }
-    return 0;
-}
-
-/* ---------- Alias et builtins ---------- */
-
-static const char *resolve_alias(const char *name) {
-    static const char *table[][2] = {
-        {"list", "ls"}, {"show", "cat"}, {"copy", "cp"}, {"move", "mv"},
-        {"del", "rm"}, {"newdir", "mkdir"}, {"newfile", "touch"}
-    };
-    for (size_t i = 0; i < sizeof table / sizeof table[0]; i++)
-        if (strcmp(name, table[i][0]) == 0) return table[i][1];
-    return name;
-}
-
-static int is_assignment(const char *s) {
-    if (!(isalpha((unsigned char)s[0]) || s[0] == '_')) return 0;
-    const char *eq = strchr(s, '=');
-    if (!eq) return 0;
-    for (const char *p = s; p < eq; p++)
-        if (!(isalnum((unsigned char)*p) || *p == '_')) return 0;
-    return 1;
-}
-
-static int is_builtin(const char *n) {
-    static const char *names[] = {"go", "quit", "path", "say", "info", "past", "osinfo", "export"};
-    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
-        if (strcmp(n, names[i]) == 0) return 1;
-    return is_assignment(n);
-}
-
-static int do_export(const char *arg) {
-    const char *eq = strchr(arg, '=');
-    if (!eq) return 0;  /* "export VAR" : rien a faire */
-    char *name = strndup(arg, (size_t)(eq - arg));
-    int r = setenv(name, eq + 1, 1);
-    free(name);
-    return r == 0 ? 0 : 1;
-}
-
-static int run_builtin(Cmd *c) {
-    const char *n = c->argv[0];
-
-    if (is_assignment(n)) return do_export(n);
-
-    if (strcmp(n, "go") == 0) {            /* cd : DOIT etre dans le shell parent */
-        const char *dir = c->argc > 1 ? c->argv[1] : getenv("HOME");
-        if (!dir || chdir(dir) < 0) { perror("go"); return 1; }
-        return 0;
-    }
-    if (strcmp(n, "quit") == 0) {          /* exit */
-        fflush(stdout);
-        exit(c->argc > 1 ? atoi(c->argv[1]) : last_status);
-    }
-    if (strcmp(n, "path") == 0) {          /* pwd */
-        char buf[4096];
-        if (!getcwd(buf, sizeof buf)) { perror("path"); return 1; }
-        printf("%s\n", buf);
-        return 0;
-    }
-    if (strcmp(n, "say") == 0) {           /* echo */
-        int i = 1, newline = 1;
-        if (c->argc > 1 && strcmp(c->argv[1], "-n") == 0) { newline = 0; i = 2; }
-        for (; i < c->argc; i++) {
-            printf("%s", c->argv[i]);
-            if (i < c->argc - 1) printf(" ");
-        }
-        if (newline) printf("\n");
-        return 0;
-    }
-    if (strcmp(n, "past") == 0) {          /* history */
-        for (int i = 0; i < hist_count; i++) printf("%4d  %s\n", i + 1, history[i]);
-        return 0;
-    }
-    if (strcmp(n, "osinfo") == 0) {
-        printf("Systèmes d'Exploitation -- UIR/ESIN\n");
-        return 0;
-    }
-    if (strcmp(n, "info") == 0) {          /* help */
-        printf("ocsh - mini-shell\n"
-               "Builtins : go [dir] | quit [code] | path | say [-n] txt | info | past | osinfo | export VAR=val\n"
-               "Alias    : list(ls) show(cat) copy(cp) move(mv) del(rm) newdir(mkdir) newfile(touch)\n"
-               "Syntaxe  : cmd1 -> cmd2 (pipe) | > >> < (redirections) | cmd & (arriere-plan)\n"
-               "Variables: VAR=val, $VAR, ${VAR}, $?, $!, $(cmd), `cmd`\n");
-        return 0;
-    }
-    if (strcmp(n, "export") == 0) {
-        int st = 0;
-        for (int i = 1; i < c->argc; i++) st |= do_export(c->argv[i]);
-        return st;
-    }
-    return 1;
-}
-
-/* ---------- Execution d'un pipeline ---------- */
-
-static void run_pipeline(Cmd *cmds, int n, int bg) {
-    pid_t pids[MAX_CMDS];
-    int started = 0, prev = -1, fd[2] = {-1, -1};
-
-    fflush(NULL);                 /* evite les doublons de sortie apres fork */
-    chld_mask(SIG_BLOCK);         /* le handler SIGCHLD ne doit pas voler nos wait */
-
-    for (int i = 0; i < n; i++) {
-        if (i < n - 1 && pipe(fd) < 0) {
-            perror("pipe");
-            if (prev != -1) close(prev);
-            break;
-        }
-        pid_t pid = fork();
-        if (pid < 0) {
-            perror("fork");
-            if (prev != -1) close(prev);
-            if (i < n - 1) { close(fd[0]); close(fd[1]); }
-            break;
-        }
-        if (pid == 0) {                       /* ===== ENFANT ===== */
-            Cmd *c = &cmds[i];
-            signal(SIGINT, SIG_DFL);
-            signal(SIGQUIT, SIG_DFL);
-            signal(SIGTSTP, SIG_DFL);
-            chld_mask(SIG_UNBLOCK);
-            if (bg) {
-                setpgid(0, 0);                /* Ctrl-C ne tue pas l'arriere-plan */
-                if (i == 0 && !c->in_file) {
-                    int z = open("/dev/null", O_RDONLY);
-                    if (z >= 0) { dup2(z, STDIN_FILENO); close(z); }
+            if (depth == 0) {
+                size_t n = j - (i + 2) - 1;
+                char *tmp = strndup(input + i + 2, n);
+                if (!tmp) { free(result); return NULL; }
+                FILE *fp = popen(tmp, "r");
+                free(tmp);
+                if (fp) {
+                    char chunk[256];
+                    while (fgets(chunk, sizeof(chunk), fp)) {
+                        size_t k = strlen(chunk);
+                        while (out + k + 2 > cap) {
+                            cap *= 2; result = realloc(result, cap);
+                            if (!result) { pclose(fp); return NULL; }
+                        }
+                        memcpy(result + out, chunk, k); out += k;
+                    }
+                    pclose(fp);
                 }
+                consumed = j - i;
             }
-            if (prev != -1) { dup2(prev, STDIN_FILENO); close(prev); }
-            if (i < n - 1) { close(fd[0]); dup2(fd[1], STDOUT_FILENO); close(fd[1]); }
-            if (apply_redirs(c) < 0) _exit(1);
-
-            if (is_builtin(c->argv[0])) {
-                int s = run_builtin(c);
-                fflush(stdout);
-                _exit(s);
+        } else if (input[i] == '`') {
+            size_t j = i + 1;
+            while (input[j] && input[j] != '`') j++;
+            if (input[j] == '`') {
+                char *tmp = strndup(input + i + 1, j - i - 1);
+                if (!tmp) { free(result); return NULL; }
+                FILE *fp = popen(tmp, "r");
+                free(tmp);
+                if (fp) {
+                    char chunk[256];
+                    while (fgets(chunk, sizeof(chunk), fp)) {
+                        size_t k = strlen(chunk);
+                        while (out + k + 2 > cap) {
+                            cap *= 2; result = realloc(result, cap);
+                            if (!result) { pclose(fp); return NULL; }
+                        }
+                        memcpy(result + out, chunk, k); out += k;
+                    }
+                    pclose(fp);
+                }
+                consumed = j - i + 1;
             }
-            c->argv[0] = (char *)resolve_alias(c->argv[0]);
-            execvp(c->argv[0], c->argv);       /* remplace l'image du processus */
-            if (errno == ENOENT) fprintf(stderr, "ocsh: commande introuvable: %s\n", c->argv[0]);
-            else perror(c->argv[0]);
-            _exit(127);
         }
-        /* ===== PARENT ===== */
-        pids[started++] = pid;
-        if (prev != -1) close(prev);
-        if (i < n - 1) { close(fd[1]); prev = fd[0]; } else prev = -1;
-    }
 
-    if (started > 0) {
-        if (bg) {
-            last_bg_pid = pids[started - 1];
-            printf("[bg] %d\n", (int)last_bg_pid);
-            last_status = 0;
+        if (consumed) {
+            i += consumed;
         } else {
-            for (int k = 0; k < started; k++) {
-                int st = 0;
-                while (waitpid(pids[k], &st, 0) < 0 && errno == EINTR) {}
-                if (k == started - 1)
-                    last_status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+            if (out + 2 > cap) {
+                cap *= 2; result = realloc(result, cap);
+                if (!result) return NULL;
             }
+            result[out++] = input[i++];
         }
     }
-    chld_mask(SIG_UNBLOCK);
+    /* Les retours à la ligne terminaux sont supprimés, comme dans un shell. */
+    while (out && result[out - 1] == '\n') out--;
+    result[out] = '\0';
+    return result;
 }
 
-/* ---------- Traitement d'une ligne complete ---------- */
+/* Complétion simple des noms de fichiers dans le répertoire courant.
+ * Le terminal reste en mode canonique : la touche Tab complète après Entrée
+ * n'est donc pas interceptée ici. La fonction est utilisée par le lecteur
+ * interactif ci-dessous lorsqu'il reçoit un caractère Tab en mode brut.
+ */
+static void complete_filename(char *line, size_t *length, size_t capacity) {
+    size_t start = *length;
+    while (start > 0 && !isspace((unsigned char)line[start - 1])) start--;
+    const char *prefix = line + start;
+    size_t plen = *length - start;
+    DIR *dir = opendir(".");
+    if (!dir) return;
 
-static void execute_line(const char *line_in) {
-    char *line = expand(line_in);
-    size_t len = strlen(line);
-    while (len && SP(line[len - 1])) line[--len] = '\0';
-
-    int bg = 0;
-    if (len && line[len - 1] == '&') { bg = 1; line[--len] = '\0'; }
-    if (len == 0) { free(line); return; }
-
-    char *segs[MAX_CMDS];
-    int n = split_pipeline(line, segs);
-    if (n < 0) { fprintf(stderr, "ocsh: trop de commandes dans le pipe\n"); free(line); return; }
-
-    Cmd cmds[MAX_CMDS];
-    int parsed = 0, ok = 1;
-    for (int i = 0; i < n; i++) {
-        if (parse_cmd(segs[i], &cmds[i]) < 0 || cmds[i].argc == 0) {
-            if (cmds[i].argc == 0) fprintf(stderr, "ocsh: erreur de syntaxe (commande vide)\n");
-            parsed = i + 1;
-            ok = 0;
-            break;
-        }
-        parsed = i + 1;
+    char *matches[128];
+    int count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL && count < 128) {
+        if (!strncmp(entry->d_name, prefix, plen))
+            matches[count++] = strdup(entry->d_name);
     }
+    closedir(dir);
 
-    if (ok) {
-        if (n == 1 && !bg && is_builtin(cmds[0].argv[0])) {
-            /* builtin seul : execute DANS le shell (obligatoire pour go/quit/export) */
-            int s0 = dup(STDIN_FILENO), s1 = dup(STDOUT_FILENO);
-            if (apply_redirs(&cmds[0]) == 0) last_status = run_builtin(&cmds[0]);
-            else last_status = 1;
+    if (count == 1) {
+        size_t mlen = strlen(matches[0]);
+        if (*length + mlen - plen + 1 < capacity) {
+            memcpy(line + *length, matches[0] + plen, mlen - plen);
+            *length += mlen - plen;
+            line[*length] = '\0';
+            putchar('\r');
+            printf("ocsh> %s", line);
             fflush(stdout);
-            dup2(s0, STDIN_FILENO);
-            dup2(s1, STDOUT_FILENO);
-            close(s0); close(s1);
-        } else {
-            run_pipeline(cmds, n, bg);
         }
-    } else {
-        last_status = 2;
-    }
-
-    for (int i = 0; i < parsed; i++) free_cmd(&cmds[i]);
-    free(line);
-}
-
-/* ---------- Lecture, historique, scripts ---------- */
-
-static char *read_line(const char *prompt) {
-#ifdef USE_READLINE
-    return readline(prompt);
-#else
-    char buf[4096];
-    for (;;) {
-        fputs(prompt, stdout);
+    } else if (count > 1) {
+        putchar('\n');
+        for (int i = 0; i < count; i++) {
+            printf("%s  ", matches[i]);
+        }
+        putchar('\n');
+        printf("ocsh> %s", line);
         fflush(stdout);
-        if (fgets(buf, sizeof buf, stdin)) {
-            buf[strcspn(buf, "\n")] = '\0';
-            return strdup(buf);
-        }
-        if (ferror(stdin) && errno == EINTR) { clearerr(stdin); continue; }
-        return NULL;
     }
-#endif
+    for (int i = 0; i < count; i++) free(matches[i]);
 }
 
-static void add_history_entry(const char *line) {
-    if (hist_count < MAX_HIST) history[hist_count++] = strdup(line);
-#ifdef USE_READLINE
-    add_history(line);
-#endif
+/* Lecture interactive caractère par caractère pour gérer Tab et Retour arrière. */
+static ssize_t read_interactive(char *buffer, size_t capacity) {
+    if (!isatty(STDIN_FILENO)) {
+        if (!fgets(buffer, (int)capacity, stdin)) return -1;
+        return (ssize_t)strlen(buffer);
+    }
+
+    struct termios oldt, raw;
+    if (tcgetattr(STDIN_FILENO, &oldt) != 0) return -1;
+    raw = oldt;
+    raw.c_lflag &= (tcflag_t) ~(ICANON | ECHO);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return -1;
+
+    size_t len = 0;
+    while (len + 1 < capacity) {
+        char c;
+        ssize_t n = read(STDIN_FILENO, &c, 1);
+        if (n <= 0) break;
+        if (c == '\n' || c == '\r') {
+            putchar('\n');
+            break;
+        } else if (c == 4 && len == 0) { /* Ctrl+D */
+            tcsetattr(STDIN_FILENO, TCSAFLUSH, &oldt);
+            return -1;
+        } else if (c == 127 || c == '\b') {
+            if (len) {
+                len--; buffer[len] = '\0';
+                write(STDOUT_FILENO, "\b \b", 3);
+            }
+        } else if (c == '\t') {
+            buffer[len] = '\0';
+            complete_filename(buffer, &len, capacity);
+        } else if (isprint((unsigned char)c) || c == ' ') {
+            buffer[len++] = c;
+            buffer[len] = '\0';
+            write(STDOUT_FILENO, &c, 1);
+        }
+    }
+    buffer[len] = '\0';
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &oldt);
+    return (ssize_t)len;
 }
 
-static void run_file(FILE *f) {
+/* Exécute les lignes d'un script. Syntaxe prise en charge :
+ * if commande / then / ... / else / ... / fi
+ * for nom in valeur1 valeur2 / do / ... / done
+ * while commande / do / ... / done
+ * Les blocs peuvent être imbriqués.
+ */
+static int run_script_range(char **lines, int begin, int end);
+
+static int find_matching_end(char **lines, int start, int end,
+                             const char *open1, const char *open2,
+                             const char *close_word, int *else_line) {
+    int depth = 0;
+    if (else_line) *else_line = -1;
+    for (int i = start; i < end; i++) {
+        char tmp[MAX_LINE];
+        snprintf(tmp, sizeof(tmp), "%s", lines[i]);
+        char *s = tmp;
+        while (isspace((unsigned char)*s)) s++;
+        if (!strncmp(s, open1, strlen(open1)) ||
+            (open2 && !strncmp(s, open2, strlen(open2)))) depth++;
+        else if (else_line && depth == 1 && !strcmp(s, "else")) *else_line = i;
+        else if (!strcmp(s, close_word)) {
+            depth--;
+            if (depth == 0) return i;
+        }
+    }
+    return -1;
+}
+
+static int run_script_range(char **lines, int begin, int end) {
+    int status = 0;
+    for (int i = begin; i < end; i++) {
+        char work[MAX_LINE];
+        snprintf(work, sizeof(work), "%s", lines[i]);
+        char *s = work;
+        while (isspace((unsigned char)*s)) s++;
+        size_t slen = strlen(s);
+        while (slen && isspace((unsigned char)s[slen - 1])) s[--slen] = '\0';
+        if (!*s || *s == '#') continue;
+
+        if (!strncmp(s, "if ", 3)) {
+            int else_at = -1;
+            int close_at = find_matching_end(lines, i, end, "if ", NULL, "fi", &else_at);
+            if (close_at < 0) {
+                fprintf(stderr, "ocsh: if sans fi\n"); return 2;
+            }
+            char *condition = s + 3;
+            int cond_status = execute_line(condition);
+            int body_start = i + 1;
+            if (body_start < close_at && !strcmp(lines[body_start], "then")) body_start++;
+            if (cond_status == 0) {
+                status = run_script_range(lines, body_start,
+                                          else_at >= 0 ? else_at : close_at);
+            } else if (else_at >= 0) {
+                status = run_script_range(lines, else_at + 1, close_at);
+            }
+            i = close_at;
+        } else if (!strncmp(s, "for ", 4)) {
+            int close_at = find_matching_end(lines, i, end, "for ", "while ", "done", NULL);
+            if (close_at < 0) { fprintf(stderr, "ocsh: for sans done\n"); return 2; }
+            char var[128] = "";
+            char values[MAX_LINE] = "";
+            if (sscanf(s, "for %127s in %4095[^\n]", var, values) < 2) {
+                fprintf(stderr, "ocsh: syntaxe: for VAR in valeurs\n"); return 2;
+            }
+            char *body_start_ptr = (i + 1 < close_at && !strcmp(lines[i + 1], "do"))
+                                   ? lines[i + 2] : lines[i + 1];
+            (void)body_start_ptr;
+            int body_start = i + 1;
+            if (body_start < close_at && !strcmp(lines[body_start], "do")) body_start++;
+            char *save = NULL;
+            for (char *v = strtok_r(values, " \t", &save); v; v = strtok_r(NULL, " \t", &save)) {
+                setenv(var, v, 1);
+                status = run_script_range(lines, body_start, close_at);
+            }
+            i = close_at;
+        } else if (!strncmp(s, "while ", 6)) {
+            int close_at = find_matching_end(lines, i, end, "for ", "while ", "done", NULL);
+            if (close_at < 0) { fprintf(stderr, "ocsh: while sans done\n"); return 2; }
+            int body_start = i + 1;
+            if (body_start < close_at && !strcmp(lines[body_start], "do")) body_start++;
+            int iterations = 0;
+            while (iterations++ < 1000 && execute_line(s + 6) == 0)
+                status = run_script_range(lines, body_start, close_at);
+            if (iterations >= 1000)
+                fprintf(stderr, "ocsh: limite de 1000 iterations atteinte\n");
+            i = close_at;
+        } else if (!strcmp(s, "then") || !strcmp(s, "do") ||
+                   !strcmp(s, "else") || !strcmp(s, "fi") ||
+                   !strcmp(s, "done")) {
+            continue;
+        } else {
+            status = execute_line(s);
+        }
+        if (!shell_running) break;
+    }
+    return status;
+}
+
+static int run_script_file(const char *filename) {
+    FILE *fp = fopen(filename, "r");
+    if (!fp) { perror(filename); return 1; }
+    char **lines = NULL;
+    size_t count = 0, cap = 0;
+    char *line = NULL;
+    size_t linecap = 0;
+    while (getline(&line, &linecap, fp) >= 0) {
+        if (count == cap) {
+            cap = cap ? cap * 2 : 32;
+            char **tmp = realloc(lines, cap * sizeof(char *));
+            if (!tmp) { perror("realloc"); break; }
+            lines = tmp;
+        }
+        line[strcspn(line, "\r\n")] = '\0';
+        lines[count++] = strdup(line);
+    }
+    free(line);
+    fclose(fp);
+    int status = run_script_range(lines, 0, (int)count);
+    for (size_t i = 0; i < count; i++) free(lines[i]);
+    free(lines);
+    return status;
+}
+
+static void load_startup_file(void) {
+    const char *home = getenv("HOME");
+    char path[1024];
+    if (!home) return;
+    snprintf(path, sizeof(path), "%s/.ocshrc", home);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return; /* Le fichier est facultatif. */
     char *line = NULL;
     size_t cap = 0;
-    ssize_t r;
-    while ((r = getline(&line, &cap, f)) != -1) {
-        line[strcspn(line, "\n")] = '\0';
-        char *p = line;
-        while (SP(*p)) p++;
-        if (*p == '\0' || *p == '#') continue;
-        execute_line(p);
+    while (getline(&line, &cap, fp) >= 0) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (*line) execute_line(line);
     }
     free(line);
+    fclose(fp);
 }
 
-static void load_rc(void) {
-    const char *home = getenv("HOME");
-    if (!home) return;
-    char path[4096];
-    snprintf(path, sizeof path, "%s/.ocshrc", home);
-    FILE *f = fopen(path, "r");
-    if (!f) return;
-    run_file(f);
-    fclose(f);
+
+/* Remplace $VAR, ${VAR}, $?, et $! par leur valeur. */
+static char *expand_variables(const char *input) {
+    size_t cap = strlen(input) * 4 + 128;
+    size_t out = 0;
+    char *result = malloc(cap);
+    if (!result) return NULL;
+
+    for (size_t i = 0; input[i];) {
+        if (input[i] == '$') {
+            i++;
+            char value[64] = "";
+            char name[256] = "";
+            size_t n = 0;
+
+            if (input[i] == '?') {
+                snprintf(value, sizeof(value), "%d", last_status);
+                i++;
+            } else if (input[i] == '!') {
+                snprintf(value, sizeof(value), "%ld", (long)last_background_pid);
+                i++;
+            } else {
+                int braced = input[i] == '{';
+                if (braced) i++;
+                while (input[i] && (isalnum((unsigned char)input[i]) ||
+                       input[i] == '_') && n < sizeof(name) - 1)
+                    name[n++] = input[i++];
+                name[n] = '\0';
+                if (braced && input[i] == '}') i++;
+                const char *env = getenv(name);
+                if (env) snprintf(value, sizeof(value), "%s", env);
+            }
+
+            size_t vlen = strlen(value);
+            while (out + vlen + 2 > cap) {
+                cap *= 2;
+                result = realloc(result, cap);
+                if (!result) return NULL;
+            }
+            memcpy(result + out, value, vlen);
+            out += vlen;
+        } else {
+            if (out + 2 > cap) {
+                cap *= 2;
+                result = realloc(result, cap);
+                if (!result) return NULL;
+            }
+            result[out++] = input[i++];
+        }
+    }
+    result[out] = '\0';
+    return result;
 }
 
-/* ---------- main ---------- */
+/* Découpe une ligne en mots en respectant les guillemets.
+ * Les opérateurs <, > et >> doivent être séparés par des espaces.
+ */
+static int tokenize(char *line, char **argv) {
+    int argc = 0;
+    char *p = line;
+
+    while (*p && argc < MAX_ARGS - 1) {
+        while (isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+
+        char *start = p;
+        char quote = 0;
+        char *writep = p;
+
+        while (*p) {
+            if (quote) {
+                if (*p == quote) {
+                    quote = 0;
+                    p++;
+                } else {
+                    *writep++ = *p++;
+                }
+            } else if (*p == '\'' || *p == '"') {
+                quote = *p++;
+            } else if (isspace((unsigned char)*p)) {
+                p++; /* avancer avant d'écrire le terminateur sur l'ancien espace */
+                break;
+            } else {
+                *writep++ = *p++;
+            }
+        }
+        *writep = '\0';
+        argv[argc++] = start;
+        while (isspace((unsigned char)*p)) p++;
+    }
+    argv[argc] = NULL;
+    return argc;
+}
+
+/* ---------- Builtins ---------- */
+
+static int is_parent_builtin(const char *cmd) {
+    return cmd && (!strcmp(cmd, "go") || !strcmp(cmd, "cd") ||
+                   !strcmp(cmd, "quit") || !strcmp(cmd, "exit") ||
+                   !strcmp(cmd, "export"));
+}
+
+static int run_builtin(char **argv) {
+    if (!argv[0]) return 0;
+
+    if (!strcmp(argv[0], "go") || !strcmp(argv[0], "cd")) {
+        const char *dest = argv[1] ? argv[1] : getenv("HOME");
+        if (!dest) dest = "/";
+        if (chdir(dest) != 0) {
+            perror("ocsh: go");
+            return 1;
+        }
+        return 0;
+    }
+
+    if (!strcmp(argv[0], "quit") || !strcmp(argv[0], "exit")) {
+        shell_running = 0;
+        return 0;
+    }
+
+    if (!strcmp(argv[0], "pwd")) {
+        char cwd[1024];
+        if (getcwd(cwd, sizeof(cwd))) puts(cwd);
+        else perror("ocsh: pwd");
+        return 0;
+    }
+
+    if (!strcmp(argv[0], "say") || !strcmp(argv[0], "echo")) {
+        for (int i = 1; argv[i]; i++) {
+            if (i > 1) putchar(' ');
+            fputs(argv[i], stdout);
+        }
+        putchar('\n');
+        return 0;
+    }
+
+    if (!strcmp(argv[0], "help")) {
+        puts("Builtins : go [dossier], quit, pwd, say, help, history, path, info, export");
+        puts("Alias    : list=ls, show=cat, copy=cp, move=mv, del=rm");
+        puts("           newdir=mkdir, newfile=touch");
+        puts("Redirections : commande < fichier, commande > fichier, commande >> fichier");
+        puts("Pipe : commande1 -> commande2       Arriere-plan : commande &");
+        return 0;
+    }
+
+    if (!strcmp(argv[0], "history")) {
+        for (int i = 0; i < history_count; i++)
+            printf("%d  %s\n", i + 1, history[i]);
+        return 0;
+    }
+
+    if (!strcmp(argv[0], "path")) {
+        const char *p = getenv("PATH");
+        puts(p ? p : "");
+        return 0;
+    }
+
+    if (!strcmp(argv[0], "info")) {
+        puts("Systemes d'Exploitation -- UIR/ESIN");
+        return 0;
+    }
+
+    if (!strcmp(argv[0], "export")) {
+        if (!argv[1]) {
+            extern char **environ;
+            for (char **e = environ; *e; e++) puts(*e);
+            return 0;
+        }
+        char *eq = strchr(argv[1], '=');
+        if (!eq) {
+            fprintf(stderr, "ocsh: export: utiliser NOM=valeur\n");
+            return 1;
+        }
+        *eq = '\0';
+        if (setenv(argv[1], eq + 1, 1) != 0) perror("ocsh: export");
+        return 0;
+    }
+
+    return -1; /* Ce n'est pas un builtin. */
+}
+
+/* Convertit les noms d'alias du sujet vers les commandes Unix. */
+static void apply_alias(char **argv) {
+    if (!argv[0]) return;
+    const char *replacement = NULL;
+    if (!strcmp(argv[0], "list")) replacement = "ls";
+    else if (!strcmp(argv[0], "show")) replacement = "cat";
+    else if (!strcmp(argv[0], "copy")) replacement = "cp";
+    else if (!strcmp(argv[0], "move")) replacement = "mv";
+    else if (!strcmp(argv[0], "del")) replacement = "rm";
+    else if (!strcmp(argv[0], "newdir")) replacement = "mkdir";
+    else if (!strcmp(argv[0], "newfile")) replacement = "touch";
+
+    if (replacement) argv[0] = (char *)replacement;
+}
+
+/* ---------- Redirections et exécution ---------- */
+
+static int apply_redirections(char **argv) {
+    int in_fd = -1, out_fd = -1;
+    int j = 0;
+
+    for (int i = 0; argv[i]; i++) {
+        if (!strcmp(argv[i], "<") || !strcmp(argv[i], ">") ||
+            !strcmp(argv[i], ">>")) {
+            char op[3];
+            snprintf(op, sizeof(op), "%s", argv[i]);
+            if (!argv[i + 1]) {
+                fprintf(stderr, "ocsh: fichier manquant apres %s\n", op);
+                return -1;
+            }
+            const char *filename = argv[++i];
+            if (!strcmp(op, "<")) {
+                in_fd = open(filename, O_RDONLY);
+                if (in_fd < 0) { perror(filename); return -1; }
+            } else {
+                int flags = O_WRONLY | O_CREAT |
+                            (!strcmp(op, ">>") ? O_APPEND : O_TRUNC);
+                out_fd = open(filename, flags, 0644);
+                if (out_fd < 0) { perror(filename); return -1; }
+            }
+        } else {
+            argv[j++] = argv[i];
+        }
+    }
+    argv[j] = NULL;
+
+    if (in_fd >= 0) {
+        if (dup2(in_fd, STDIN_FILENO) < 0) perror("dup2");
+        close(in_fd);
+    }
+    if (out_fd >= 0) {
+        if (dup2(out_fd, STDOUT_FILENO) < 0) perror("dup2");
+        close(out_fd);
+    }
+    return 0;
+}
+
+static void execute_stage(char **argv) {
+    if (!argv[0]) _exit(0);
+
+    /* Dans un processus fils, les builtins simples peuvent aussi être lancés. */
+    int b = run_builtin(argv);
+    if (b >= 0) {
+        fflush(stdout);
+        fflush(stderr);
+        _exit(b);
+    }
+
+    apply_alias(argv);
+    execvp(argv[0], argv);
+    fprintf(stderr, "ocsh: %s: commande introuvable\n", argv[0]);
+    _exit(127);
+}
+
+static int execute_line(char *line) {
+    char *substituted = command_substitute(line);
+    if (!substituted) return 1;
+    char *expanded = expand_variables(substituted);
+    free(substituted);
+    if (!expanded) {
+        fprintf(stderr, "ocsh: memoire insuffisante\n");
+        return 1;
+    }
+
+    /* Détecte le mode arrière-plan : un & final. */
+    size_t len = strlen(expanded);
+    while (len && isspace((unsigned char)expanded[len - 1])) expanded[--len] = '\0';
+    int background = (len && expanded[len - 1] == '&');
+    if (background) expanded[--len] = '\0';
+
+    /* Sépare les étapes d'un pipeline avec l'opérateur ->. */
+    char *stages[MAX_STAGES];
+    int count = 0;
+    /* Le séparateur de pipe est exactement "->". */
+    char *cursor = expanded;
+    while (cursor && count < MAX_STAGES) {
+        char *arrow = strstr(cursor, "->");
+        if (arrow) {
+            *arrow = '\0';
+            stages[count++] = cursor;
+            cursor = arrow + 2;
+        } else {
+            stages[count++] = cursor;
+            break;
+        }
+    }
+    if (count == 0) { free(expanded); return 0; }
+
+    char *args[MAX_STAGES][MAX_ARGS];
+    int argc[MAX_STAGES];
+    for (int s = 0; s < count; s++) {
+        argc[s] = tokenize(stages[s], args[s]);
+        if (argc[s] == 0) { free(expanded); return 0; }
+    }
+
+    /* Un builtin qui modifie le shell doit s'exécuter dans le parent. */
+    if (count == 1 && !background && is_parent_builtin(args[0][0])) {
+        int status = run_builtin(args[0]);
+        free(expanded);
+        return status < 0 ? 0 : status;
+    }
+
+    int pipes[MAX_STAGES - 1][2];
+    for (int i = 0; i < count - 1; i++) {
+        if (pipe(pipes[i]) < 0) {
+            perror("ocsh: pipe");
+            free(expanded);
+            return 1;
+        }
+    }
+
+    pid_t pids[MAX_STAGES];
+    for (int i = 0; i < count; i++) {
+        pids[i] = fork();
+        if (pids[i] < 0) {
+            perror("ocsh: fork");
+            free(expanded);
+            return 1;
+        }
+        if (pids[i] == 0) {
+            /* Branche les entrées/sorties du pipeline. */
+            if (i > 0) dup2(pipes[i - 1][0], STDIN_FILENO);
+            if (i < count - 1) dup2(pipes[i][1], STDOUT_FILENO);
+            for (int k = 0; k < count - 1; k++) {
+                close(pipes[k][0]);
+                close(pipes[k][1]);
+            }
+            if (apply_redirections(args[i]) < 0) _exit(1);
+            execute_stage(args[i]);
+        }
+    }
+
+    for (int i = 0; i < count - 1; i++) {
+        close(pipes[i][0]);
+        close(pipes[i][1]);
+    }
+
+    if (background) {
+        last_background_pid = pids[count - 1];
+        printf("[%ld] lance en arriere-plan\n", (long)last_background_pid);
+        free(expanded);
+        return 0;
+    }
+
+    int status = 0;
+    for (int i = 0; i < count; i++) {
+        int wstatus;
+        if (waitpid(pids[i], &wstatus, 0) > 0) {
+            if (i == count - 1) {
+                if (WIFEXITED(wstatus)) status = WEXITSTATUS(wstatus);
+                else if (WIFSIGNALED(wstatus)) status = 128 + WTERMSIG(wstatus);
+            }
+        }
+    }
+    free(expanded);
+    return status;
+}
+
+/* Le shell ne doit pas s'arrêter lorsqu'on appuie sur Ctrl+C au prompt. */
+static void handle_sigint(int sig) {
+    (void)sig;
+    write(STDOUT_FILENO, "\n", 1);
+}
 
 int main(int argc, char **argv) {
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sigemptyset(&sa.sa_mask);
-    sa.sa_handler = on_sigint;
-    sa.sa_flags = 0;
-    sigaction(SIGINT, &sa, NULL);
+    signal(SIGINT, handle_sigint);
 
-    sa.sa_handler = on_sigchld;
-    sa.sa_flags = SA_RESTART;
-    sigaction(SIGCHLD, &sa, NULL);
+    /* Le fichier ~/.ocshrc est chargé au démarrage du shell interactif. */
+    if (argc == 1) load_startup_file();
 
-    signal(SIGQUIT, SIG_IGN);
-    signal(SIGTSTP, SIG_IGN);
-
-    load_rc();
-
-    if (argc > 1) {                         /* mode script : ./ocsh script.ocsh */
-        FILE *f = fopen(argv[1], "r");
-        if (!f) { perror(argv[1]); return 1; }
-        run_file(f);
-        fclose(f);
-        return last_status;
+    /* Un argument signifie : exécuter le fichier comme script ocsh. */
+    if (argc >= 2) {
+        int result = run_script_file(argv[1]);
+        for (int i = 0; i < history_count; i++) free(history[i]);
+        return result;
     }
 
-    for (;;) {                              /* boucle REPL */
-        report_done();
-        char *line = read_line("ocsh> ");
-        if (!line) { printf("\n"); break; } /* Ctrl-D */
-        if (*line) {
-            add_history_entry(line);
-            execute_line(line);
-        }
-        free(line);
+    while (shell_running) {
+        while (waitpid(-1, NULL, WNOHANG) > 0) { /* récupération des processus terminés */ }
+        print_prompt();
+        char input[MAX_LINE];
+        ssize_t n = read_interactive(input, sizeof(input));
+        if (n < 0) break;
+
+        while (n > 0 && (input[n - 1] == '\n' || input[n - 1] == '\r'))
+            input[--n] = '\0';
+        if (!*input) continue;
+
+        add_history(input);
+        last_status = execute_line(input);
     }
-    return last_status;
+
+    for (int i = 0; i < history_count; i++) free(history[i]);
+    puts("Au revoir !");
+    return 0;
 }
