@@ -60,7 +60,6 @@
 
 Placez-vous dans le dossier `code/` :
 
-'''bash
 cd code
 make
 
@@ -70,8 +69,6 @@ gcc -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L -o ocsh ocsh.c
 
 Pour nettoyer les fichiers compilés :
 
-'''text
-'''bash
 make clean
 
 ### Lancement de `ocsh`
