@@ -15,6 +15,7 @@
 ├── README.md           # Description du projet et instructions d'exécution
 ├── report.pdf          # Rapport de 2 à 4 pages (approche, difficultés, résultats, liens avec le cours)
 └── demo.mp4            # Vidéo de démonstration (caméra ouverte) présentant le travail et le code
+```
 
 ## 2. Architecture et fonctionnalités implémentées
 
