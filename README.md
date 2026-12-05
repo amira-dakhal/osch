@@ -15,6 +15,7 @@
 ├── README.md           # Description du projet et instructions d'exécution
 ├── report.pdf          # Rapport de 2 à 4 pages (approche, difficultés, résultats, liens avec le cours)
 └── demo.mp4            # Vidéo de démonstration (caméra ouverte) présentant le travail et le code
+
 2. Architecture et fonctionnalités implémentées
 Boucle REPL (main, print_prompt, read_interactive, execute_line) : affiche le prompt ocsh:<répertoire_courant>>  (ou ocsh> ), lit la ligne saisie caractère par caractère en mode brut (termios) avec gestion du retour arrière, Ctrl+D et auto-complétion des fichiers via la touche Tab (complete_filename), effectue la substitution de commandes et l'expansion des variables, découpe le pipeline sur ->, analyse les arguments (tokenize) puis exécute les processus.
 
@@ -85,28 +86,25 @@ Environnement Linux avec un compilateur C (gcc) et make.
 Compilation avec Makefile ou gcc
 Placez-vous dans le dossier code/ :
 
-Bash
 cd code
+
 make
+
 Ou compilez directement avec gcc :
 
-Bash
 gcc -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L -o ocsh ocsh.c
+
 Pour nettoyer les fichiers compilés :
 
-Bash
 make clean
+
 Lancement de ocsh
-Mode interactif (REPL) :
+Mode interactif (REPL) : ./ocsh
 
-Bash
-./ocsh
-Mode script :
+Mode script : ./ocsh script.ocsh
 
-Bash
-./ocsh script.ocsh
 4. Scénario de démonstration
-Plaintext
+
 ocsh> list
 ocsh> go ..
 ocsh> pwd
@@ -117,6 +115,7 @@ ocsh> sleep 10 &
 ocsh> ps
 ocsh> osinfo
 ocsh> quit
+
 5. Concepts du cours mobilisés
 Programme vs processus : un programme est juste un fichier sur le disque (comme l'exécutable ocsh), alors qu'un processus est ce programme en train de tourner en mémoire avec son propre PID, sa mémoire et ses fichiers ouverts.
 
@@ -129,3 +128,4 @@ Builtins non forkables : certaines commandes comme go/cd, quit/exit ou export do
 IPC et descripteurs de fichiers (0, 1, 2) : chaque processus utilise 0 (entrée standard), 1 (sortie standard) et 2 (erreur standard) ; pipe() crée un canal entre deux commandes (->), et dup2() redirige ces entrées/sorties vers un fichier (<, >, >>) ou vers un pipe.
 
 Signaux et frontière mode utilisateur / mode noyau : un signal (comme SIGINT avec Ctrl+C) est un message envoyé à un processus pour l'interrompre ou le prévenir ; le mode utilisateur est l'espace normal de ton programme, et le mode noyau est l'espace privilégié où le système exécute les appels système (fork, open, pipe, etc.).
+
