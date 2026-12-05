@@ -16,7 +16,7 @@
 ├── report.pdf          # Rapport de 2 à 4 pages (approche, difficultés, résultats, liens avec le cours)
 └── demo.mp4            # Vidéo de démonstration (caméra ouverte) présentant le travail et le code
 ```
-2. Architecture et fonctionnalités implémentées
+## 2. Architecture et fonctionnalités implémentées
 Boucle REPL (main, print_prompt, read_interactive, execute_line) : affiche le prompt ocsh:<répertoire_courant>>  (ou ocsh> ), lit la ligne saisie caractère par caractère en mode brut (termios) avec gestion du retour arrière, Ctrl+D et auto-complétion des fichiers via la touche Tab (complete_filename), effectue la substitution de commandes et l'expansion des variables, découpe le pipeline sur ->, analyse les arguments (tokenize) puis exécute les processus.
 
 Commandes internes (Builtins) : exécutées directement dans le processus parent lorsqu'elles sont lancées seules (sans pipe ni arrière-plan &) afin de modifier l'état réel du shell (go/cd, quit/exit, export) :
@@ -79,7 +79,7 @@ Chargement automatique de ~/.ocshrc au démarrage du shell interactif (load_star
 
 Exécution de fichiers scripts via ./ocsh script.ocsh avec prise en charge des commentaires (#) et des structures de contrôle imbriquées if ... then ... else ... fi, for VAR in ... do ... done et while ... do ... done (run_script_range).
 
-3. Compilation et exécution
+## 3. Compilation et exécution
 Prérequis
 Environnement Linux avec un compilateur C (gcc) et make.
 
@@ -103,7 +103,7 @@ Mode interactif (REPL) : ./ocsh
 
 Mode script : ./ocsh script.ocsh
 
-4. Scénario de démonstration
+## 4. Scénario de démonstration
 
 ocsh> list
 ocsh> go ..
@@ -116,7 +116,7 @@ ocsh> ps
 ocsh> osinfo
 ocsh> quit
 
-5. Concepts du cours mobilisés
+## 5. Concepts du cours mobilisés
 Programme vs processus : un programme est juste un fichier sur le disque (comme l'exécutable ocsh), alors qu'un processus est ce programme en train de tourner en mémoire avec son propre PID, sa mémoire et ses fichiers ouverts.
 
 Appels système fork() / execvp() / waitpid() : fork() crée un clone (un processus fils) du shell, execvp() remplace le code de ce fils par la commande à lancer (ex. ls), et waitpid() fait attendre le shell parent jusqu'à ce que la commande soit finie tout en récupérant son code de retour.
