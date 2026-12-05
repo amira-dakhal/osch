@@ -7,6 +7,7 @@
 
 ## 1. Structure du dépôt
 
+```text
 .
 ├── code/
 │   ├── Makefile
